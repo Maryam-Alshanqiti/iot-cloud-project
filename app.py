@@ -14,7 +14,7 @@ from datetime import datetime, timezone, timedelta
 from functools import wraps
 
 from flask import (Flask, request, jsonify, render_template, session,
-                   redirect, url_for, abort)
+                   redirect, url_for, abort, g)
 from werkzeug.security import generate_password_hash, check_password_hash
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -143,6 +143,67 @@ def admin_required(view):
             return render_template("forbidden.html"), 403
         return view(*args, **kwargs)
     return wrapped
+
+
+def require_scope(*allowed):
+    """
+    Authorisation for machine-to-machine callers.
+
+    The key answers "who are you" (authentication). The scope stored beside it
+    answers "what may you do" (authorisation). Before this, one shared key
+    unlocked everything it guarded; now a stolen device key cannot change
+    configuration or read stored history.
+
+    401 - no key, or a key we do not recognise: we do not know you.
+    403 - a valid key without the scope this endpoint needs: we know you,
+          and the answer is still no.
+    """
+    def decorator(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            presented = request.headers.get("X-API-Key")
+            if not presented:
+                return jsonify(error="unauthorized",
+                               detail="X-API-Key header is required"), 401
+
+            try:
+                key = query("""SELECT id, scope, owner FROM api_keys
+                               WHERE key_value = %s AND active;""",
+                            (presented,), one=True)
+            except Exception as e:
+                app.logger.error("api key lookup failed: %s", e)
+                return jsonify(error="database error"), 500
+
+            if not key:
+                audit("api_key_rejected", request.path, username="unknown key")
+                return jsonify(error="unauthorized",
+                               detail="unknown or revoked API key"), 401
+
+            if key["scope"] not in allowed:
+                audit("api_scope_denied",
+                      "%s requires %s, key holds '%s'"
+                      % (request.path, " or ".join(allowed), key["scope"]),
+                      username=key["owner"])
+                return jsonify(error="forbidden",
+                               detail="this key is not permitted on this endpoint",
+                               your_scope=key["scope"],
+                               required_scope=list(allowed)), 403
+
+            g.api_key = key
+
+            # Usage tracking only - never fail a good request over it.
+            try:
+                with get_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE api_keys SET last_used = NOW() WHERE id = %s;",
+                            (key["id"],))
+            except Exception:
+                pass
+
+            return view(*args, **kwargs)
+        return wrapped
+    return decorator
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -312,10 +373,8 @@ def health():
 # API
 # ----------------------------------------------------------------------
 @app.route("/api/readings", methods=["POST"])
+@require_scope("ingest", "admin")
 def add_reading():
-    if request.headers.get("X-API-Key") != API_KEY:
-        return jsonify(error="unauthorized"), 401
-
     data = request.get_json(silent=True) or {}
 
     required = ["device_id", "temperature", "humidity", "mode"]
@@ -365,6 +424,7 @@ def list_readings_api():
 
 
 @app.route("/api/config", methods=["GET"])
+@require_scope("ingest", "read", "admin")
 def get_config():
     """The edge device polls this to learn which mode it should run in."""
     device_id = request.args.get("device_id", "esp32-01")
@@ -407,14 +467,12 @@ def set_config():
 
 
 @app.route("/api/decision", methods=["POST"])
+@require_scope("ingest", "admin")
 def add_decision():
     """
     Called by the device whenever its adaptive policy changes behaviour.
-    Machine-to-machine, so it authenticates with the API key, not a session.
+    Machine-to-machine, so it is authorised by key scope, not by a session.
     """
-    if request.headers.get("X-API-Key") != API_KEY:
-        return jsonify(error="unauthorized"), 401
-
     d = request.get_json(silent=True) or {}
     decision = d.get("decision")
     if decision not in ("naive", "smart"):
@@ -630,3 +688,5 @@ def export_csv():
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)
+
+Add scope-based API authorisation
